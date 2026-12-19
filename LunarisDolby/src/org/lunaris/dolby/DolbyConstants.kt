@@ -30,11 +30,17 @@ object DolbyConstants {
     const val PREF_VOLUME = "dolby_volume"
     const val PREF_PRESETS_MIGRATED = "presets_migrated"
     const val PREF_BAND_MODE = "dolby_band_mode"
-    const val PREF_MISOUND = "misound_enable"
 
     // Audio HAL key for Xiaomi's MiSound processing (libmisound in the aurisys
     // playback chain). The HAL starts with it on and forgets it when it restarts.
     const val MISOUND_HAL_KEY = "MisoundEnable"
+
+    // Equalizer inside libmisound, set through the same HAL as MISOUND_HAL_KEY.
+    const val MISOUND_EQ_GAINS_KEY = "EQGains"
+    const val MISOUND_EQ_ENABLE_KEY = "EQEnable"
+    const val MISOUND_EQ_VALUES = 10
+    const val MISOUND_EQ_MIN_DB = -6f
+    const val MISOUND_EQ_MAX_DB = 6f
 
     const val PREF_FILE_PRESETS = "presets"
 
