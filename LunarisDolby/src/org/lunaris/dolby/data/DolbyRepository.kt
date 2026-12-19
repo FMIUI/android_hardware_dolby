@@ -12,6 +12,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.provider.Settings
 import android.util.Log
+import java.util.Locale
 import org.lunaris.dolby.DolbyConstants
 import org.lunaris.dolby.DolbyConstants.DsParam
 import org.lunaris.dolby.R
@@ -31,6 +32,9 @@ class DolbyRepository(private val context: Context) : AutoCloseable {
     
     private val _isOnSpeaker = MutableStateFlow(checkIsOnSpeaker())
     val isOnSpeaker: StateFlow<Boolean> = _isOnSpeaker.asStateFlow()
+
+    private val _miSoundOutput = MutableStateFlow(checkMiSoundOutput())
+    val miSoundOutput: StateFlow<MiSoundOutput> = _miSoundOutput.asStateFlow()
     
     private val _currentProfile = MutableStateFlow(0)
     val currentProfile: StateFlow<Int> = _currentProfile.asStateFlow()
@@ -40,6 +44,7 @@ class DolbyRepository(private val context: Context) : AutoCloseable {
     
     private var isReleased = false
     private var lastSentMiSound = -1
+    private var lastSentMiSoundEq: String? = null
     
     private var cachedPresets: List<EqualizerPreset>? = null
     private val presetCacheLock = Any()
@@ -89,65 +94,86 @@ class DolbyRepository(private val context: Context) : AutoCloseable {
         try {
             val prefs = getProfilePrefs(profile)
             
-            val ieqPreset = prefs.getString(DolbyConstants.PREF_IEQ, "0")?.toIntOrNull() ?: 0
-            dolbyEffect.setDapParameter(DsParam.IEQ_PRESET, ieqPreset, profile)
-            
-            val hpVirtualizer = prefs.getBoolean(DolbyConstants.PREF_HP_VIRTUALIZER, false)
-            dolbyEffect.setDapParameter(DsParam.HEADPHONE_VIRTUALIZER, hpVirtualizer, profile)
-            
-            val spkVirtualizer = prefs.getBoolean(DolbyConstants.PREF_SPK_VIRTUALIZER, false)
-            dolbyEffect.setDapParameter(DsParam.SPEAKER_VIRTUALIZER, spkVirtualizer, profile)
-            
-            if (stereoWideningSupported) {
+            // Only what the user changed is sent again. A key that is not stored keeps the
+            // value the profile has in dax-default.xml; sending a fixed default here would
+            // replace the tuning (IEQ, dialogue enhancer, volume leveler) on every start.
+            prefs.getString(DolbyConstants.PREF_IEQ, null)?.toIntOrNull()?.let {
+                dolbyEffect.setDapParameter(DsParam.IEQ_PRESET, it, profile)
+            }
+
+            if (prefs.contains(DolbyConstants.PREF_HP_VIRTUALIZER)) {
+                val hpVirtualizer = prefs.getBoolean(DolbyConstants.PREF_HP_VIRTUALIZER, false)
+                dolbyEffect.setDapParameter(DsParam.HEADPHONE_VIRTUALIZER, hpVirtualizer, profile)
+            }
+
+            if (prefs.contains(DolbyConstants.PREF_SPK_VIRTUALIZER)) {
+                val spkVirtualizer = prefs.getBoolean(DolbyConstants.PREF_SPK_VIRTUALIZER, false)
+                dolbyEffect.setDapParameter(DsParam.SPEAKER_VIRTUALIZER, spkVirtualizer, profile)
+            }
+
+            if (stereoWideningSupported && prefs.contains(DolbyConstants.PREF_STEREO_WIDENING)) {
                 val stereoWidening = prefs.getInt(DolbyConstants.PREF_STEREO_WIDENING, 32)
                 dolbyEffect.setDapParameter(DsParam.STEREO_WIDENING_AMOUNT, stereoWidening, profile)
             }
-            
-            val dialogueEnabled = prefs.getBoolean(DolbyConstants.PREF_DIALOGUE, false)
-            dolbyEffect.setDapParameter(DsParam.DIALOGUE_ENHANCER_ENABLE, dialogueEnabled, profile)
-            
-            val dialogueAmount = prefs.getInt(DolbyConstants.PREF_DIALOGUE_AMOUNT, 6)
-            dolbyEffect.setDapParameter(DsParam.DIALOGUE_ENHANCER_AMOUNT, dialogueAmount, profile)
-            
-            val bassEnabled = prefs.getBoolean(DolbyConstants.PREF_BASS, false)
-            dolbyEffect.setDapParameter(DsParam.BASS_ENHANCER_ENABLE, bassEnabled, profile)
-            
-            if (volumeLevelerSupported) {
+
+            if (prefs.contains(DolbyConstants.PREF_DIALOGUE)) {
+                val dialogueEnabled = prefs.getBoolean(DolbyConstants.PREF_DIALOGUE, false)
+                dolbyEffect.setDapParameter(DsParam.DIALOGUE_ENHANCER_ENABLE, dialogueEnabled, profile)
+            }
+
+            if (prefs.contains(DolbyConstants.PREF_DIALOGUE_AMOUNT)) {
+                val dialogueAmount = prefs.getInt(DolbyConstants.PREF_DIALOGUE_AMOUNT, 6)
+                dolbyEffect.setDapParameter(DsParam.DIALOGUE_ENHANCER_AMOUNT, dialogueAmount, profile)
+            }
+
+            if (prefs.contains(DolbyConstants.PREF_BASS)) {
+                val bassEnabled = prefs.getBoolean(DolbyConstants.PREF_BASS, false)
+                dolbyEffect.setDapParameter(DsParam.BASS_ENHANCER_ENABLE, bassEnabled, profile)
+            }
+
+            if (volumeLevelerSupported && prefs.contains(DolbyConstants.PREF_VOLUME)) {
                 val volumeLeveler = prefs.getBoolean(DolbyConstants.PREF_VOLUME, false)
                 dolbyEffect.setDapParameter(DsParam.VOLUME_LEVELER_ENABLE, volumeLeveler, profile)
             }
-            
+
             DolbyConstants.dlog(TAG, "Successfully restored all settings for profile $profile")
         } catch (e: Exception) {
             DolbyConstants.dlog(TAG, "Failed to restore profile settings: ${e.message}")
         }
     }
 
+    // This app is persistent, so Android restarts it at once if this throws. A failed effect
+    // call in the service's onCreate became a crash loop of about 9 per second. Get a new
+    // effect instead; the next audio change applies the state again.
     fun applySavedState() {
-    checkEffect()
-        val enabled = defaultPrefs.getBoolean(DolbyConstants.PREF_ENABLE, false)
-        dolbyEffect.dsOn = enabled
-        if (enabled) {
-            restoreSavedProfileIfNeeded()
+        try {
+            checkEffect()
+            val enabled = defaultPrefs.getBoolean(DolbyConstants.PREF_ENABLE, false)
+            dolbyEffect.dsOn = enabled
+            if (enabled) {
+                restoreSavedProfileIfNeeded()
+            }
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Can't apply Dolby state: ${e.message}")
+            recreateEffect()
         }
         applyMiSound()
     }
 
-    // Kept in Settings.Global, not only in dolby_prefs: everything else this app shows is read
-    // back from the Dolby effect, so MiSound is the one switch that depends on the file alone,
-    // and testers saw it come back off after a reboot. The pref is still written and is
-    // migrated once.
-    fun getMiSoundEnabled(): Boolean {
-        val resolver = context.contentResolver
-        val stored = Settings.Global.getInt(resolver, MISOUND_SETTING, -1)
-        if (stored != -1) return stored == 1
-        val fromPrefs = defaultPrefs.getBoolean(DolbyConstants.PREF_MISOUND, false)
+    private fun recreateEffect() {
         try {
-            Settings.Global.putInt(resolver, MISOUND_SETTING, if (fromPrefs) 1 else 0)
-        } catch (e: Exception) {
-            Log.w(TAG, "Can't store MiSound state: ${e.message}")
+            dolbyEffect.release()
+            dolbyEffect = createDolbyEffect()
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Can't recreate Dolby effect: ${e.message}")
         }
-        return fromPrefs
+    }
+
+    // Stock HyperOS runs Dolby or Mi Sound, never both: Dolby off turns Mi Sound on. This switch
+    // says whether Mi Sound plays while Dolby is off, on by default. It is a new setting because
+    // the old one meant "together with Dolby" and was off for nearly everyone.
+    fun getMiSoundEnabled(): Boolean {
+        return Settings.Global.getInt(context.contentResolver, MISOUND_SETTING, 1) == 1
     }
 
     fun setMiSoundEnabled(enabled: Boolean) {
@@ -157,7 +183,6 @@ class DolbyRepository(private val context: Context) : AutoCloseable {
         } catch (e: Exception) {
             Log.w(TAG, "Can't store MiSound state: ${e.message}")
         }
-        defaultPrefs.edit().putBoolean(DolbyConstants.PREF_MISOUND, enabled).apply()
         Log.i(TAG, "MiSound set to $enabled")
         applyMiSound()
     }
@@ -165,14 +190,77 @@ class DolbyRepository(private val context: Context) : AutoCloseable {
     // The HAL ignores a value equal to its current one, so this is cheap to repeat.
     private fun applyMiSound() {
         try {
-            val value = if (getMiSoundEnabled()) 1 else 0
+            val dolbyOn = defaultPrefs.getBoolean(DolbyConstants.PREF_ENABLE, false)
+            val value = if (getMiSoundEnabled() && !dolbyOn) 1 else 0
             if (value != lastSentMiSound) {
                 Log.i(TAG, "Sending ${DolbyConstants.MISOUND_HAL_KEY}=$value")
                 lastSentMiSound = value
             }
             audioManager.setParameters("${DolbyConstants.MISOUND_HAL_KEY}=$value")
+            if (value == 1) {
+                applyMiSoundEq()
+            }
         } catch (e: Exception) {
             Log.w(TAG, "Error applying MiSound state: ${e.message}")
+        }
+    }
+
+    fun getMiSoundEqGains(output: MiSoundOutput): List<Float> {
+        val saved = defaultPrefs.getString(miSoundEqPref(output), null)
+            ?: return output.defaultGains
+        // Stored as sent, ten values, so the speaker's seven are the first ones.
+        val gains = saved.split("#").mapNotNull { it.toFloatOrNull() }.take(output.bands.size)
+        return if (gains.size == output.bands.size) gains else output.defaultGains
+    }
+
+    fun setMiSoundEqGains(output: MiSoundOutput, gains: List<Float>) {
+        if (isReleased || output == MiSoundOutput.OTHER || gains.size != output.bands.size) return
+        val saved = gains.map {
+            it.coerceIn(DolbyConstants.MISOUND_EQ_MIN_DB, DolbyConstants.MISOUND_EQ_MAX_DB)
+        }
+        defaultPrefs.edit().putString(miSoundEqPref(output), formatMiSoundEqGains(saved)).apply()
+        applyMiSound()
+    }
+
+    private fun miSoundEqPref(output: MiSoundOutput) = "misound_eq_${output.name.lowercase(Locale.ROOT)}"
+
+    // Always ten values, one decimal. libmisound reads ten tokens without checking for the end,
+    // so fewer crash the audio HAL, and the HAL formats its command into 128 bytes, which leaves
+    // 71 characters: a cut value is the same crash. The speaker's EQ reads the first seven.
+    private fun formatMiSoundEqGains(gains: List<Float>): String {
+        return List(DolbyConstants.MISOUND_EQ_VALUES) { gains.getOrElse(it) { 0f } }
+            .joinToString("#") { String.format(Locale.ROOT, "%.1f", it) }
+    }
+
+    // Unlike MisoundEnable, the HAL passes these on every time, so send only what changed. Two
+    // calls, gains first: the HAL handles EQEnable first and sends its stored gains along with it.
+    private fun applyMiSoundEq() {
+        val output = checkMiSoundOutput()
+        if (output == MiSoundOutput.OTHER) return
+        val gains = getMiSoundEqGains(output)
+        val value = formatMiSoundEqGains(gains)
+        val enable = if (gains.any { it != 0f }) 1 else 0
+        val state = "$value/$enable"
+        if (state == lastSentMiSoundEq) return
+        Log.i(TAG, "Sending Mi Sound EQ for $output: $state")
+        audioManager.setParameters("${DolbyConstants.MISOUND_EQ_GAINS_KEY}=$value")
+        audioManager.setParameters("${DolbyConstants.MISOUND_EQ_ENABLE_KEY}=$enable")
+        lastSentMiSoundEq = state
+    }
+
+    private fun checkMiSoundOutput(): MiSoundOutput {
+        return try {
+            when (audioManager.getDevicesForAttributes(ATTRIBUTES_MEDIA)[0].type) {
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> MiSoundOutput.SPEAKER
+                AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                AudioDeviceInfo.TYPE_USB_DEVICE,
+                AudioDeviceInfo.TYPE_USB_HEADSET -> MiSoundOutput.HEADPHONES
+                else -> MiSoundOutput.OTHER
+            }
+        } catch (e: Exception) {
+            DolbyConstants.dlog(TAG, "Error checking Mi Sound output: ${e.message}")
+            MiSoundOutput.OTHER
         }
     }
 
@@ -189,6 +277,9 @@ class DolbyRepository(private val context: Context) : AutoCloseable {
     fun updateSpeakerState() {
         if (!isReleased) {
             _isOnSpeaker.value = checkIsOnSpeaker()
+            _miSoundOutput.value = checkMiSoundOutput()
+            // Also the way back after an audio HAL restart, which forgets the EQ.
+            lastSentMiSoundEq = null
         }
     }
 
@@ -208,6 +299,7 @@ class DolbyRepository(private val context: Context) : AutoCloseable {
             checkEffect()
             dolbyEffect.dsOn = enabled
             defaultPrefs.edit().putBoolean(DolbyConstants.PREF_ENABLE, enabled).apply()
+            applyMiSound()
         } catch (e: Exception) {
             DolbyConstants.dlog(TAG, "Error setting Dolby enabled: ${e.message}")
         }
@@ -957,7 +1049,7 @@ class DolbyRepository(private val context: Context) : AutoCloseable {
     }
 
     companion object {
-        private const val MISOUND_SETTING = "lunaris_dolby_misound_enable"
+        private const val MISOUND_SETTING = "lunaris_dolby_misound_when_off"
         private const val TAG = "DolbyRepository"
         private const val EFFECT_PRIORITY = 100
         
